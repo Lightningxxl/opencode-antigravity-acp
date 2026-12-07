@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -469,6 +469,28 @@ export function buildAgySpawnEnv(
   return env
 }
 
+/**
+ * Builds the spawn options for `agy acp`.
+ *
+ * `windowsHide` keeps the console window hidden on Windows: `agy.exe` is a
+ * console-subsystem binary, and OpenCode commonly runs as a headless
+ * background service, so Windows otherwise allocates a visible console per
+ * ACP process. Node ignores the flag on other platforms. `detached` stays
+ * false on Windows so the process remains tied to the plugin lifecycle.
+ */
+export function buildAgySpawnOptions(
+  options: AcpProcessOptions,
+  platform: NodeJS.Platform = process.platform,
+): SpawnOptions {
+  return {
+    cwd: options.cwd,
+    stdio: ["pipe", "pipe", "pipe"],
+    env: buildAgySpawnEnv(),
+    detached: platform !== "win32",
+    windowsHide: true,
+  }
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -492,12 +514,11 @@ export class AcpProcess {
 
     const binary = options.binaryPath ?? resolveAgyBinary()
     this.binary = binary
-    this.proc = spawn(binary, args, {
-      cwd: options.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(),
-      detached: process.platform !== "win32",
-    })
+    this.proc = spawn(
+      binary,
+      args,
+      buildAgySpawnOptions(options),
+    ) as ChildProcessWithoutNullStreams
 
     this.proc.stdin.on("error", (err) => {
       this.closed = true

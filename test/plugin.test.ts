@@ -7,6 +7,7 @@ import {
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
+  buildAgySpawnOptions,
   buildModelCatalog,
   discoverAcpModels,
   resolveAcpAuthMethod,
@@ -95,6 +96,21 @@ describe("resolveAgyBinary & missing binary handling", () => {
     await expect(
       discoverAcpModels("/tmp", { binaryPath: "/nonexistent/path/agy-missing-bin" }),
     ).rejects.toBeInstanceOf(AgyNotFoundError)
+  })
+})
+
+describe("buildAgySpawnOptions", () => {
+  test("hides the Windows console window and keeps stdio piped", () => {
+    const opts = buildAgySpawnOptions({ cwd: "/tmp/acp-test-dir" }, "win32")
+    expect(opts.windowsHide).toBe(true)
+    expect(opts.detached).toBe(false)
+    expect(opts.stdio).toEqual(["pipe", "pipe", "pipe"])
+  })
+
+  test("keeps detached on non-Windows platforms", () => {
+    const opts = buildAgySpawnOptions({ cwd: "/tmp/acp-test-dir" }, "linux")
+    expect(opts.windowsHide).toBe(true)
+    expect(opts.detached).toBe(true)
   })
 })
 
