@@ -13,6 +13,12 @@ export class AgyNotFoundError extends Error {
   }
 }
 
+// Quota is recognised only from the structured ACP error (data.status), never from message text or a bare code.
+export function isStructuredQuotaError(err: unknown): boolean {
+  const data = (err as { acpData?: unknown } | null | undefined)?.acpData
+  return !!data && typeof data === "object" && (data as { status?: unknown }).status === "RESOURCE_EXHAUSTED"
+}
+
 function isExecutableFile(filePath: string): boolean {
   try {
     const stat = fs.statSync(filePath)
@@ -255,6 +261,17 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
 
 function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
+}
+
+// A session result that advertises at least one model, either as `models.availableModels` or as a `model` config option.
+export function hasLiveModelCatalog(sessionResult: any): boolean {
+  const availableModels = sessionResult?.models?.availableModels
+  if (Array.isArray(availableModels) && availableModels.length > 0) return true
+  const configOptions: Array<any> = Array.isArray(sessionResult?.configOptions)
+    ? sessionResult.configOptions
+    : []
+  const modelOpt = configOptions.find((c) => c?.id === "model")
+  return Array.isArray(modelOpt?.options) && modelOpt.options.length > 0
 }
 
 export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredModel[] {
@@ -1027,7 +1044,8 @@ export async function discoverAcpModels(
   try {
     await proc.initialize()
     const sess = await proc.newSession({ cwd, mcpServers: [] })
-    const catalog = buildModelCatalog(sess)
+    // An empty answer must not become FALLBACK_MODELS, which would replace a valid cached catalog.
+    const catalog = hasLiveModelCatalog(sess) ? buildModelCatalog(sess) : []
     if (sess?.sessionId) {
       await proc.closeSession(String(sess.sessionId))
     }

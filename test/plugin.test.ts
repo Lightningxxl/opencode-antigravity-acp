@@ -10,6 +10,7 @@ import {
   buildAgySpawnOptions,
   buildModelCatalog,
   discoverAcpModels,
+  hasLiveModelCatalog,
   resolveAcpAuthMethod,
   resolveAgyBinary,
   type AcpDiscoveredModel,
@@ -1794,7 +1795,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           return Promise.resolve({ stopReason: "end_turn" })
         })
         fake.resumeSession = async () => {
-          throw new Error("session gone")
+          throw Object.assign(new Error("session gone"), { acpCode: -32002 })
         }
         return fake as any
       },
@@ -2555,7 +2556,7 @@ describe("CodeRabbit final 8 findings", () => {
       authenticate: async () => ({}),
       newSession: async () => ({ sessionId: "acp-fresh-restart" }),
       resumeSession: async () => {
-        throw new Error("session gone")
+        throw Object.assign(new Error("session gone"), { acpCode: -32002 })
       },
       setModel: async () => {},
       setMode: async () => {},
@@ -3313,5 +3314,208 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       release()
       await bridge.disposeAll()
     })
+  })
+})
+
+describe("session/resume results and errors, cached catalog on empty discovery", () => {
+  afterEach(() => {
+    resetSharedCatalogForTests()
+  })
+
+  const SID = "ses-resume"
+  const KEY = `antigravity-acp:session:${SID}`
+  const acpError = (code: number, data?: unknown) => Object.assign(new Error(`acp error ${code}`), { acpCode: code, acpData: data })
+
+  function makeResumeBridge(resume: (params: any) => Promise<any>, extra?: { newSession?: () => Promise<any>; onCatalogChanged?: () => void; onSetModel?: (bridge: SessionBridgeManager) => Promise<void>; removeFails?: boolean }) {
+    const holder: { bridge?: SessionBridgeManager } = {}
+    const store = new Map<string, unknown>([[KEY, "acp-stored"]])
+    const ctx: any = makeMockCtx()
+    ctx.storage = {
+      get: (k: string) => Effect.succeed(store.get(k)),
+      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+      remove: (k: string) => (extra?.removeFails ? Effect.fail(new Error("remove failed")) : Effect.sync(() => void store.delete(k))),
+    }
+    const calls = { resume: 0, newSession: 0, prompts: [] as string[] }
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      onCatalogChanged: extra?.onCatalogChanged,
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => {
+            calls.newSession++
+            return extra?.newSession ? extra.newSession() : { sessionId: "acp-fresh" }
+          },
+          resumeSession: async (params: any) => {
+            calls.resume++
+            return resume(params)
+          },
+          setModel: async () => {
+            await extra?.onSetModel?.(holder.bridge!)
+          },
+          setMode: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => {},
+          prompt: async (sid: string) => {
+            calls.prompts.push(sid)
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+    holder.bridge = bridge
+    const turn = async () => {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const res = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": SID },
+      } as any)
+      return readAllParts(res.stream)
+    }
+    return { bridge, store, calls, turn }
+  }
+
+  test("an empty `{}` session/resume result keeps the stored session", async () => {
+    for (const result of [{}, { sessionId: "" }, { sessionId: undefined }]) {
+      const { bridge, store, calls, turn } = makeResumeBridge(async () => result)
+      const parts = await turn()
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+      expect(calls.newSession).toBe(0)
+      expect(calls.prompts).toEqual(["acp-stored"])
+      expect(store.get(KEY)).toBe("acp-stored")
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a resume result that names a session id uses that id", async () => {
+    const { bridge, store, calls, turn } = makeResumeBridge(async () => ({ sessionId: "acp-renamed" }))
+    await turn()
+    expect(calls.newSession).toBe(0)
+    expect(calls.prompts).toEqual(["acp-renamed"])
+    expect(store.get(KEY)).toBe("acp-renamed")
+    await bridge.disposeAll()
+  })
+
+  const UNREADABLE = "Failed to read session acp-stored; retry, or load it with session/load"
+  for (const [code, message] of [
+    [-32002, "Resource not found"],
+    [-32601, "Method not found"],
+    [-32603, UNREADABLE],
+  ] as const) {
+    test(`resume error ${code} (${message.slice(0, 22)}...) falls back to session/new`, async () => {
+      const { bridge, store, calls, turn } = makeResumeBridge(async () => {
+        throw Object.assign(new Error(`${message} (ACP code ${code})`), { acpCode: code })
+      })
+      const parts = await turn()
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
+      expect(calls.newSession).toBe(1)
+      expect(calls.prompts).toEqual(["acp-fresh"])
+      expect(store.get(KEY)).toBe("acp-fresh")
+      await bridge.disposeAll()
+    })
+  }
+
+  const finalErrors: Array<[string, () => Error]> = [
+    ["authentication required (-32000)", () => acpError(-32000)],
+    ["an unrelated internal error (-32603)", () => Object.assign(new Error("Internal error (ACP code -32603)"), { acpCode: -32603 })],
+    ["structured quota error", () => acpError(-32603, { status: "RESOURCE_EXHAUSTED" })],
+    ["request timeout (no ACP code)", () => new Error("ACP request session/resume timed out")],
+  ]
+  for (const [label, makeErr] of finalErrors) {
+    test(`resume failure with ${label} is not turned into a new conversation`, async () => {
+      const { bridge, store, calls, turn } = makeResumeBridge(async () => {
+        throw makeErr()
+      })
+      // A rejected stream would make OpenCode Core retry the model call (up to 10 times), so the failure is a local status message.
+      const parts = await turn()
+      const text = parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")
+      expect(text).toContain("Could not resume the Antigravity session")
+      expect(text).toContain("/agy-reset")
+      expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
+      expect(calls.resume).toBe(1)
+      expect(calls.newSession).toBe(0)
+      expect(calls.prompts).toEqual([])
+      expect(store.get(KEY)).toBe("acp-stored") // the stored conversation is kept for the next attempt
+      await bridge.disposeAll()
+    })
+  }
+
+  test("a resume failure on the stale-install retry also ends the turn with a local status message", async () => {
+    let reset = false
+    const { bridge, store, calls, turn } = makeResumeBridge(
+      async () => {
+        if (calls.resume === 1) return {}
+        throw acpError(-32000)
+      },
+      {
+        // A reset that lands during setModel makes the first install stale; its storage removal fails, so the stored id stays.
+        removeFails: true,
+        onSetModel: async (b) => {
+          if (reset) return
+          reset = true
+          await b.resetSession(SID)
+        },
+      },
+    )
+    const parts = await turn()
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("resume_failed")
+    expect(calls.resume).toBe(2)
+    expect(calls.prompts).toEqual([])
+    expect(store.get(KEY)).toBe("acp-stored")
+    await bridge.disposeAll()
+  })
+
+  test("hasLiveModelCatalog is true only for an advertised model list", () => {
+    expect(hasLiveModelCatalog(undefined)).toBe(false)
+    expect(hasLiveModelCatalog({})).toBe(false)
+    expect(hasLiveModelCatalog({ models: { availableModels: [] } })).toBe(false)
+    expect(hasLiveModelCatalog({ configOptions: [{ id: "mode", options: [{ value: "x" }] }] })).toBe(false)
+    expect(hasLiveModelCatalog({ configOptions: [{ id: "model", options: [] }] })).toBe(false)
+    expect(hasLiveModelCatalog({ models: { availableModels: [{ modelId: "m1" }] } })).toBe(true)
+    expect(hasLiveModelCatalog({ configOptions: [{ id: "model", options: [{ value: "m1" }] }] })).toBe(true)
+  })
+
+  test("a resume result without a model list does not replace the live catalog with the fallback list", async () => {
+    let changed = 0
+    const { bridge, turn } = makeResumeBridge(
+      async () => ({ sessionId: "acp-stored", configOptions: [{ id: "mode", options: [{ value: "default" }] }] }),
+      { onCatalogChanged: () => void changed++ },
+    )
+    const live: AcpDiscoveredModel[] = [
+      { id: "gemini-4-neon", name: "Gemini 4 Neon", family: "gemini-4-neon", defaultAcpModelId: "gemini-4-neon", variants: [] },
+    ]
+    ;(bridge as any).catalog = live
+    await turn()
+    expect(changed).toBe(0)
+    expect(bridge.getModels()).toBe(live)
+    await bridge.disposeAll()
+  })
+
+  test("discoverAcpModels returns no models, not the fallback list, when the session result advertises none", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-discover-"))
+    try {
+      const bin = path.join(dir, "fake-agy.mjs")
+      fs.writeFileSync(
+        bin,
+        `import readline from "node:readline"
+const rl = readline.createInterface({ input: process.stdin })
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n")
+rl.on("line", (line) => {
+  const m = JSON.parse(line)
+  if (m.method === "session/new") reply(m.id, { sessionId: "probe-1" })
+  else reply(m.id, {})
+})
+`,
+      )
+      // The runtime that runs the tests runs the stub, so no `bun` or `node` on PATH is needed.
+      const launcher = path.join(dir, "fake-agy")
+      fs.writeFileSync(launcher, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(bin)}\n`, { mode: 0o755 })
+      expect(await discoverAcpModels(dir, { binaryPath: launcher })).toEqual([])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

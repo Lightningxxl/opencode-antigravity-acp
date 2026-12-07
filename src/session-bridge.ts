@@ -13,6 +13,8 @@ import {
   FALLBACK_MODELS,
   buildModelCatalog,
   discoverAcpModels,
+  hasLiveModelCatalog,
+  isStructuredQuotaError,
   resolveAcpModelTarget,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
@@ -208,6 +210,28 @@ const DEFAULT_SESSION_TITLE_RE =
 
 function isDefaultSessionTitle(title: unknown): boolean {
   return title === undefined || (typeof title === "string" && DEFAULT_SESSION_TITLE_RE.test(title))
+}
+
+// `session/resume` may fall back to `session/new` only when the stored session itself is the problem: unknown
+// session (-32002) or unsupported method (-32601) per the ACP error codes, or the -32603 "Failed to read session"
+// that `agy acp` 1.5.25 answers for a stored session it cannot read. Auth (-32000), quota, timeouts, process exits
+// and other internal errors say nothing about the stored session and must not start a new conversation.
+function mayFallBackToNewSession(err: unknown): boolean {
+  if (isStructuredQuotaError(err)) return false
+  const e = err as { acpCode?: unknown; message?: unknown } | null | undefined
+  if (e?.acpCode === -32002 || e?.acpCode === -32601) return true
+  return e?.acpCode === -32603 && typeof e.message === "string" && /failed to read session/i.test(e.message)
+}
+
+/**
+ * Thrown when `session/resume` fails for a reason that is not about the stored session. It is turned into a local
+ * status message instead of a rejected stream, because OpenCode Core retries a failed model call.
+ */
+class AcpResumeFailedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause))
+    this.name = "AcpResumeFailedError"
+  }
 }
 
 /**
@@ -1502,6 +1526,7 @@ export class SessionBridgeManager {
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         if (this.disposed) throw new PluginDisposedError()
         let res: any
+        let resumedSessionId: string | undefined
         if (storedId) {
           try {
             res = await proc.resumeSession({
@@ -1509,14 +1534,20 @@ export class SessionBridgeManager {
               cwd: s.cwd,
               mcpServers,
             })
-          } catch {
+            // ACP allows session/resume to succeed with `{}` without echoing the sessionId.
+            if (res && typeof res === "object" && !Array.isArray(res)) {
+              resumedSessionId =
+                typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : storedId
+            }
+          } catch (err) {
+            if (s.startGeneration === startGeneration && !mayFallBackToNewSession(err)) throw new AcpResumeFailedError(err)
             res = undefined
           }
           if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         }
 
         if (this.disposed) throw new PluginDisposedError()
-        if (!res?.sessionId) {
+        if (!resumedSessionId) {
           freshSession = true
           res = await proc.newSession({
             cwd: s.cwd,
@@ -1539,7 +1570,7 @@ export class SessionBridgeManager {
           return
         }
         s.proc = proc
-        s.acpSessionId = String(res.sessionId)
+        s.acpSessionId = resumedSessionId ?? String(res.sessionId)
         s.acpToolsSignature = acpToolsSignatureFor(s)
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
@@ -1556,7 +1587,7 @@ export class SessionBridgeManager {
           await this.runStorageSet(s.sessionID, s.acpSessionId)
         }
 
-        if (res?.models?.availableModels?.length || res?.configOptions?.length) {
+        if (hasLiveModelCatalog(res)) {
           const live = normalizeCatalog(buildModelCatalog(res))
           if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
             const updatedAt = Date.now()
@@ -2636,6 +2667,15 @@ export class SessionBridgeManager {
           await bridge.softResetForHandoff(sessionID)
         }
 
+        // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.
+        const resumeFailedResponse = (err: unknown) => {
+          if (!(err instanceof AcpResumeFailedError)) return undefined
+          const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
+          s.lastError = msg
+          bridge.notifyChanged(sessionID)
+          return { stream: bridge.createImmediateTextStream(msg, "resume_failed") }
+        }
+
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
         try {
           ensured = await bridge.ensureAcpSession(s)
@@ -2656,6 +2696,8 @@ export class SessionBridgeManager {
               stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
             }
           }
+          const failed = resumeFailedResponse(err)
+          if (failed) return failed
           throw err
         }
         let { proc, acpSessionId, freshSession } = ensured
@@ -2693,7 +2735,14 @@ export class SessionBridgeManager {
           (s.proc !== undefined && s.proc !== proc) ||
           (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
         if (isStaleInstall()) {
-          const retry = await bridge.ensureAcpSession(s)
+          let retry: Awaited<ReturnType<typeof bridge.ensureAcpSession>>
+          try {
+            retry = await bridge.ensureAcpSession(s)
+          } catch (err) {
+            const failed = resumeFailedResponse(err)
+            if (failed) return failed
+            throw err
+          }
           proc = retry.proc
           acpSessionId = retry.acpSessionId
           freshSession = freshSession || retry.freshSession
