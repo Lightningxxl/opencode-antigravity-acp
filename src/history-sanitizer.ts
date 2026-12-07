@@ -298,7 +298,7 @@ function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
     // is not trusted: the captured payload must itself be valid non-empty
     // base64 (no whitespace, padded length, base64 alphabet only).
     if (data.startsWith("data:")) {
-      const match = /^data:[^;]+;base64,(.*)$/s.exec(data)
+      const match = /^data:[^,]*;base64,(.*)$/s.exec(data)
       if (!match) return undefined
       const payload = match[1]
       if (!payload || payload.length === 0) return undefined

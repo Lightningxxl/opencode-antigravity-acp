@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -16,6 +16,7 @@ import {
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
+  ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   TEXT_ONLY_HANDOFF_HEADER,
   UNSAFE_INTERNAL_SIGNATURE,
@@ -29,6 +30,7 @@ import {
   sanitizeForNonAcpModel,
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
+import plugin from "../src/index.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
@@ -3048,5 +3050,268 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const { elicitationToQuestions } = await import("../src/question-bridge.js")
     const bridged = elicitationToQuestions(agyForm)!
     expect(bridged.respond([[], [], []])).toBeUndefined()
+  })
+})
+
+describe("Auxiliary session hooks, fallback title, parameterized data: URIs", () => {
+  type Reg = { name: string; fn: (input: any) => any; opts?: any }
+
+  async function withPluginHooks(body: (regs: Reg[]) => Promise<void>) {
+    const regs: Reg[] = []
+    const ctx: any = {
+      ...makeMockCtx(),
+      session: {
+        get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
+        update: () => Effect.void,
+        hook: (name: string, fn: any, opts?: any) => (regs.push({ name, fn, opts }), Effect.void),
+      },
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      rpc: { register: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* (plugin as any).effect(ctx)
+          yield* Effect.promise(() => body(regs))
+        }),
+      ),
+    )
+    resetSharedCatalogForTests()
+  }
+
+  const unscoped = (regs: Reg[], name: string) => regs.filter((r) => r.name === name && !r.opts)
+
+  const acpTurn = () => ({
+    role: "assistant",
+    content: [
+      { type: "text", text: "LEAD" },
+      { type: "tool-call", id: "c1", name: "acp_run_command", input: { CommandLine: "echo CMD" }, providerExecuted: true },
+      { type: "tool-result", id: "c1", name: "acp_run_command", result: { type: "text", value: "OUT" }, providerExecuted: true },
+    ],
+  })
+
+  for (const hook of ["compaction", "generate", "title"] as const) {
+    test(`${hook}: ACP-hosted tool calls are rewritten as text for a non-ACP model only`, async () => {
+      await withPluginHooks(async (regs) => {
+        expect(unscoped(regs, hook)).toHaveLength(1)
+        const run = (input: any) => Effect.runPromise(unscoped(regs, hook)[0].fn(input))
+
+        const other: any[] = [{ role: "user", content: [{ type: "text", text: "U" }] }, acpTurn()]
+        await run({ model: { providerID: "anthropic" }, messages: other })
+        expect(other[1].content).toHaveLength(1)
+        expect(other[1].content[0].type).toBe("text")
+        expect(other[1].content[0].text).toContain("[Antigravity tool call `acp_run_command`")
+        expect(other[1].content[0].text).toContain("[Antigravity tool `acp_run_command` result: OUT]")
+
+        const own: any[] = [acpTurn()]
+        await run({ model: { providerID: ACP_PROVIDER_ID }, messages: own })
+        expect(own[0].content).toHaveLength(3)
+        expect(own[0].content[1].type).toBe("tool-call")
+      })
+    })
+  }
+
+  test("title: the ACP-scoped local title hook keeps working next to the unscoped sanitizer", async () => {
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.filter((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)
+      expect(scoped).toHaveLength(1)
+      const input: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "  Hello   world " }] }] }
+      await Effect.runPromise(scoped[0].fn(input))
+      expect(input.result).toBe("Hello world")
+    })
+  })
+
+  test("title: an image- or file-only first user message gets a local 'Attachment' title", async () => {
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
+      const image: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }] }] }
+      await Effect.runPromise(scoped.fn(image))
+      expect(image.result).toBe("Attachment")
+
+      const empty: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [] }] }
+      await Effect.runPromise(scoped.fn(empty))
+      expect(empty.result).toBeUndefined()
+
+      const blank: any = { model: { providerID: ACP_PROVIDER_ID }, messages: [{ role: "user", content: [{ type: "text", text: "   " }] }] }
+      await Effect.runPromise(scoped.fn(blank))
+      expect(blank.result).toBeUndefined()
+
+      const textFirst: any = {
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }, { type: "text", text: "describe it" }] }],
+      }
+      await Effect.runPromise(scoped.fn(textFirst))
+      expect(textFirst.result).toBe("describe it")
+    })
+  })
+
+  test("data: URIs with several parameters are decoded; non-base64 and remote data stay placeholders", () => {
+    const prompt: any = [
+      {
+        role: "user",
+        content: [
+          { type: "file", mediaType: "image/png", filename: "param.png", data: "data:image/png;charset=utf-8;base64,QUFBQQ==" },
+          { type: "file", mediaType: "image/png", filename: "plain.png", data: "data:image/png;base64,QUFBQQ==" },
+          { type: "file", mediaType: "image/svg+xml", filename: "inline.svg", data: "data:image/svg+xml,<svg/>" },
+          { type: "file", mediaType: "image/png", filename: "remote.png", data: "https://example.com/remote.png" },
+        ],
+      },
+    ]
+    expect(buildThinAcpPromptBlocks(prompt)).toEqual([
+      { type: "image", data: "QUFBQQ==", mimeType: "image/png" },
+      { type: "image", data: "QUFBQQ==", mimeType: "image/png" },
+      { type: "text", text: "[Attached file: inline.svg (image/svg+xml)]" },
+      { type: "text", text: "[Attached file: remote.png (image/png)]" },
+    ])
+  })
+
+  describe("session_info_update titles", () => {
+    afterEach(() => {
+      resetSharedCatalogForTests()
+    })
+
+    const DEFAULT_TITLE = "New session - 2026-01-02T03:04:05.678Z"
+
+    function makeTitleBridge(opts: {
+      currentTitle: () => string | undefined
+      updates: Array<string | string[]>
+      updateImpl?: (title: string) => Effect.Effect<void, Error>
+    }) {
+      const applied: string[] = []
+      const attempts: string[] = []
+      const ctx = makeMockCtx()
+      ctx.session.get = () => Effect.succeed({ title: opts.currentTitle(), location: { directory: "/tmp/acp-test-dir" } })
+      ctx.session.update = ({ title }: { title: string }) =>
+        Effect.suspend(() => {
+          attempts.push(title)
+          return opts.updateImpl?.(title) ?? Effect.void
+        }).pipe(Effect.tap(() => Effect.sync(() => void applied.push(title))))
+      let turn = 0
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        createProc: ({ onUpdate }) =>
+          ({
+            isClosed: false,
+            initialize: async () => ({}),
+            authenticate: async () => ({}),
+            newSession: async () => ({ sessionId: "acp-title-1" }),
+            resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+            setModel: async () => {},
+            setMode: async () => {},
+            setConfigOption: async () => {},
+            closeSession: async () => {},
+            notifyCancel: () => {},
+            cancel: async () => {},
+            prompt: async (sid: string) => {
+              const titles = [opts.updates[turn++] ?? []].flat()
+              for (const title of titles) onUpdate?.(sid, { sessionUpdate: "session_info_update", title })
+              return { stopReason: "end_turn" }
+            },
+            dispose: async () => {},
+          }) as any,
+      })
+      const runTurn = async (sessionID: string) => {
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        const res = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": sessionID },
+        } as any)
+        await readAllParts(res.stream)
+      }
+      // The update handler sets `titleUpdating` before the prompt settles, so this waits for exactly the pending lookup/update.
+      const settled = (sessionID: string) => waitFor(() => !(bridge as any).getOrCreateSession(sessionID).titleUpdating)
+      return { bridge, applied, attempts, runTurn, settled }
+    }
+
+    test("replaces the placeholder title but never a title the user set", async () => {
+      for (const [current, expected] of [
+        [DEFAULT_TITLE, ["Agy Title"]],
+        [undefined, ["Agy Title"]],
+        ["My renamed session", []],
+        [`  ${DEFAULT_TITLE}`, []],
+      ] as const) {
+        const { bridge, applied, runTurn, settled } = makeTitleBridge({ currentTitle: () => current, updates: ["Agy Title"] })
+        await runTurn("ses-title-a")
+        await settled("ses-title-a")
+        expect(applied).toEqual([...expected])
+        await bridge.disposeAll()
+      }
+    })
+
+    test("a failed title update is retried by the next identical suggestion", async () => {
+      let fail = true
+      const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: ["Same Title", "Same Title", "Same Title"],
+        updateImpl: () => (fail ? Effect.fail(new Error("update failed")) : Effect.void),
+      })
+      await runTurn("ses-title-b")
+      await settled("ses-title-b")
+      expect(attempts).toEqual(["Same Title"])
+      expect(applied).toEqual([])
+      fail = false
+      await runTurn("ses-title-b")
+      await settled("ses-title-b")
+      expect(attempts).toEqual(["Same Title", "Same Title"])
+      expect(applied).toEqual(["Same Title"])
+      // Once applied, a third identical suggestion is deduplicated.
+      await runTurn("ses-title-b")
+      await settled("ses-title-b")
+      expect(attempts).toHaveLength(2)
+      await bridge.disposeAll()
+    })
+
+    test("resetSession lets the same suggestion apply again", async () => {
+      const { bridge, applied, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: ["Reset Title", "Reset Title"],
+      })
+      await runTurn("ses-title-c")
+      await settled("ses-title-c")
+      expect(applied).toEqual(["Reset Title"])
+      await bridge.resetSession("ses-title-c")
+      await runTurn("ses-title-c")
+      await settled("ses-title-c")
+      expect(applied).toEqual(["Reset Title", "Reset Title"])
+      await bridge.disposeAll()
+    })
+
+    test("suggestions that arrive while an update is running are dropped, so an older title cannot overwrite a newer one", async () => {
+      let release!: () => void
+      const gate = new Promise<void>((r) => (release = r))
+      const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: [["First Title", "First Title", "Second Title"]],
+        updateImpl: () => Effect.promise(() => gate),
+      })
+      await runTurn("ses-title-d")
+      expect(attempts).toEqual(["First Title"])
+      release()
+      await settled("ses-title-d")
+      expect(applied).toEqual(["First Title"])
+      await bridge.disposeAll()
+    })
+
+    test("resetSession clears a stuck title update so new suggestions apply again", async () => {
+      let release!: () => void
+      const gate = new Promise<void>((r) => (release = r))
+      let calls = 0
+      const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => DEFAULT_TITLE,
+        updates: ["Stuck Title", "Fresh Title"],
+        updateImpl: () => (calls++ === 0 ? Effect.promise(() => gate) : Effect.void),
+      })
+      await runTurn("ses-title-e")
+      expect(attempts).toEqual(["Stuck Title"])
+      // The first update hangs with the flag set; a reset must not leave the session muted forever.
+      await bridge.resetSession("ses-title-e")
+      await runTurn("ses-title-e")
+      await settled("ses-title-e")
+      expect(attempts).toEqual(["Stuck Title", "Fresh Title"])
+      expect(applied).toEqual(["Fresh Title"])
+      release()
+      await bridge.disposeAll()
+    })
   })
 })
