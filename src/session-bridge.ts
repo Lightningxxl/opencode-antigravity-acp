@@ -176,8 +176,6 @@ interface WarmSpare {
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
-const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
-
 /**
  * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
  * not accumulate unbounded `agy acp` children; the LRU victim is torn down via
@@ -450,10 +448,7 @@ export class SessionBridgeManager {
     if (sharedCatalog && sharedCatalog.length > 0) {
       const prevSig = catalogSignature(this.catalog)
       this.catalog = sharedCatalog
-      return {
-        stale: Date.now() - sharedCatalogUpdatedAt > MODEL_CATALOG_TTL_MS,
-        changed: prevSig !== catalogSignature(sharedCatalog),
-      }
+      return { stale: false, changed: prevSig !== catalogSignature(sharedCatalog) }
     }
 
     try {
@@ -467,12 +462,21 @@ export class SessionBridgeManager {
         sharedCatalog = normalized
         sharedCatalogUpdatedAt = updatedAt
         this.catalog = normalized
-        return {
-          stale: Date.now() - updatedAt > MODEL_CATALOG_TTL_MS,
-          changed: prevSig !== catalogSignature(normalized),
-        }
+        return { stale: false, changed: prevSig !== catalogSignature(normalized) }
       }
     } catch {}
+
+    // No persisted catalog yet: register the built-in list so the provider is
+    // usable immediately. A real session/new refreshes the live catalog, and
+    // reloadModels (Models button / /agy-reload) forces a full discovery.
+    const fallback = normalizeCatalog(FALLBACK_MODELS)
+    if (fallback.length > 0) {
+      const prevSig = catalogSignature(this.catalog)
+      sharedCatalog = fallback
+      sharedCatalogUpdatedAt = 0
+      this.catalog = fallback
+      return { stale: false, changed: prevSig !== catalogSignature(fallback) }
+    }
 
     return { stale: true, changed: false }
   }
@@ -495,12 +499,7 @@ export class SessionBridgeManager {
   async refreshModels(options?: {
     readonly force?: boolean
   }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean }> {
-    if (
-      !options?.force &&
-      sharedCatalog &&
-      sharedCatalog.length > 0 &&
-      Date.now() - sharedCatalogUpdatedAt <= MODEL_CATALOG_TTL_MS
-    ) {
+    if (!options?.force && sharedCatalog && sharedCatalog.length > 0) {
       const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
       this.catalog = sharedCatalog
       return { models: this.catalog, changed }
