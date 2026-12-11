@@ -216,12 +216,10 @@ function isGlobalBreakerError(message: string): boolean {
 }
 
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
-let sharedCatalogUpdatedAt = 0
 let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
 
 export function resetSharedCatalogForTests(): void {
   sharedCatalog = undefined
-  sharedCatalogUpdatedAt = 0
   sharedDiscoveryPromise = undefined
 }
 
@@ -457,27 +455,17 @@ export class SessionBridgeManager {
       )) as { readonly updatedAt?: unknown; readonly models?: unknown } | undefined
       if (raw && typeof raw === "object" && isValidCatalog(raw.models)) {
         const normalized = normalizeCatalog(raw.models)
-        const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0
         const prevSig = catalogSignature(this.catalog)
         sharedCatalog = normalized
-        sharedCatalogUpdatedAt = updatedAt
         this.catalog = normalized
         return { stale: false, changed: prevSig !== catalogSignature(normalized) }
       }
     } catch {}
 
-    // No persisted catalog yet: register the built-in list so the provider is
-    // usable immediately. A real session/new refreshes the live catalog, and
+    // No persisted catalog yet: keep the built-in FALLBACK_MODELS usable
+    // immediately without populating sharedCatalog. Startup no longer spawns
+    // background discovery; a real session/new refreshes the live catalog, and
     // reloadModels (Models button / /agy-reload) forces a full discovery.
-    const fallback = normalizeCatalog(FALLBACK_MODELS)
-    if (fallback.length > 0) {
-      const prevSig = catalogSignature(this.catalog)
-      sharedCatalog = fallback
-      sharedCatalogUpdatedAt = 0
-      this.catalog = fallback
-      return { stale: false, changed: prevSig !== catalogSignature(fallback) }
-    }
-
     return { stale: true, changed: false }
   }
 
@@ -512,7 +500,6 @@ export class SessionBridgeManager {
         if (normalized.length > 0) {
           const updatedAt = Date.now()
           sharedCatalog = normalized
-          sharedCatalogUpdatedAt = updatedAt
           await this.persistCatalog(normalized, updatedAt)
         }
         return normalized
@@ -1520,7 +1507,6 @@ export class SessionBridgeManager {
             const updatedAt = Date.now()
             this.catalog = live
             sharedCatalog = live
-            sharedCatalogUpdatedAt = updatedAt
             void this.persistCatalog(live, updatedAt)
             if (!this.disposed) {
               this.onCatalogChanged?.()
