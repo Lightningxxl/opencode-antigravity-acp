@@ -565,13 +565,45 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
 export const TEXT_ONLY_HANDOFF_HEADER =
   "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
 
+/** Character budget for the plain-text history handed to a fresh ACP session. */
+export const TEXT_ONLY_HANDOFF_MAX_CHARS = 16_000
+
+/** Character budget reserved for the latest OpenCode compaction summary. */
+export const TEXT_ONLY_HANDOFF_SUMMARY_CAP = 24_000
+
+/** Character budget reserved for the recent tool-activity digest. */
+export const TEXT_ONLY_HANDOFF_TOOL_DIGEST_CAP = 8_000
+
 /** Appended when a single over-budget history line must be cut to fit. */
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
 
-function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
+const SUMMARY_PREFIX = "[Prior conversation summary]"
+const SUMMARY_BLOCK_HEADER =
+  "[Earlier conversation summary — state at compaction time; later messages may supersede it]"
+const TOOL_DIGEST_HEADER = "[Recent tool activity — evidence digest, truncated]"
+const TOOL_DIGEST_MAX_ENTRIES = 12
+
+function isSummaryPart(part: any): boolean {
+  if (!part || typeof part !== "object") return false
+  if (part.type === "compaction") return true
+  return (
+    part.type === "text" &&
+    typeof part.text === "string" &&
+    part.text.trimStart().startsWith(SUMMARY_PREFIX)
+  )
+}
+
+function summaryBody(text: string): string {
+  const trimmed = text.trimStart()
+  if (!trimmed.startsWith(SUMMARY_PREFIX)) return trimmed
+  return trimmed.slice(SUMMARY_PREFIX.length).trimStart()
+}
+
+function extractHistoryText(msg: LanguageModelV3Prompt[number], dropSummary = false): string {
   const chunks: string[] = []
   for (const part of msg.content) {
     if (!part || typeof part !== "object") continue
+    if (dropSummary && isSummaryPart(part)) continue
     if (part.type === "text" && typeof (part as any).text === "string" && (part as any).text.trim()) {
       chunks.push((part as any).text.trim())
     }
@@ -582,9 +614,114 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
 }
 
 /**
+ * Keeps the last OpenCode compaction summary out of the newest-first trim so it
+ * survives the handoff. Without this, the summary is the oldest line and the
+ * first thing dropped once recent text exceeds the budget.
+ */
+function extractLatestSummary(priorMsgs: readonly any[]): string | undefined {
+  let latest: string | undefined
+  for (const msg of priorMsgs) {
+    if (!msg || !Array.isArray(msg.content)) continue
+    for (const part of msg.content) {
+      if (!isSummaryPart(part)) continue
+      const text = typeof part.text === "string" ? part.text : ""
+      const body = summaryBody(text)
+      if (body) latest = body
+    }
+  }
+  if (!latest) return undefined
+  const capped =
+    latest.length > TEXT_ONLY_HANDOFF_SUMMARY_CAP
+      ? `${latest.slice(0, TEXT_ONLY_HANDOFF_SUMMARY_CAP - HANDOFF_TRUNCATION_MARKER.length)}${HANDOFF_TRUNCATION_MARKER}`
+      : latest
+  return `${SUMMARY_BLOCK_HEADER}\n${capped}`
+}
+
+function oneLine(value: string, maxLen: number): string {
+  const flat = value.replace(/\s+/g, " ").trim()
+  return flat.length > maxLen ? `${flat.slice(0, maxLen)}…` : flat
+}
+
+function toolInputSummary(input: any): string {
+  if (!input || typeof input !== "object") return ""
+  for (const key of ["command", "filePath", "path", "filename", "pattern", "query", "url"]) {
+    const value = (input as any)[key]
+    if (typeof value === "string" && value.trim()) return oneLine(value, 160)
+  }
+  try {
+    return oneLine(JSON.stringify(input), 160)
+  } catch {
+    return ""
+  }
+}
+
+function toolOutputSummary(output: any): string {
+  if (output == null) return ""
+  if (typeof output === "string") return oneLine(output, 300)
+  if (typeof output === "object") {
+    const value = (output as any).value ?? (output as any).text ?? (output as any).output
+    if (typeof value === "string") return oneLine(value, 300)
+    if (Array.isArray((output as any).content)) {
+      const text = (output as any).content
+        .map((item: any) => (item?.type === "text" ? String(item.text ?? "") : ""))
+        .join(" ")
+      if (text.trim()) return oneLine(text, 300)
+    }
+  }
+  try {
+    return oneLine(JSON.stringify(output), 300)
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * Compact evidence digest for handoffs: recent tool calls with truncated
+ * outputs. Carries "what was actually done" (paths, commands, errors) that the
+ * plain-text turns do not contain, without replaying native tool state.
+ */
+function buildToolDigest(priorMsgs: readonly any[]): string | undefined {
+  const entries: Array<{ call: string; output?: string }> = []
+  const byId = new Map<string, number>()
+  for (const msg of priorMsgs) {
+    if (!msg || !Array.isArray(msg.content)) continue
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") continue
+      if (part.type === "tool-call") {
+        const name = String(part.toolName ?? part.name ?? "tool")
+        const input = toolInputSummary(part.input)
+        const line = input ? `- ${name}: ${input}` : `- ${name}`
+        entries.push({ call: line })
+        if (part.toolCallId) byId.set(String(part.toolCallId), entries.length - 1)
+      } else if (part.type === "tool-result") {
+        const idx = part.toolCallId ? byId.get(String(part.toolCallId)) : undefined
+        const out = toolOutputSummary(part.output)
+        if (!out) continue
+        if (idx !== undefined && entries[idx] && !entries[idx].output) {
+          entries[idx].output = out
+        } else if (entries.length > 0) {
+          const last = entries[entries.length - 1]
+          if (!last.output) last.output = out
+        }
+      }
+    }
+  }
+  if (entries.length === 0) return undefined
+  const recent = entries.slice(-TOOL_DIGEST_MAX_ENTRIES)
+  const lines = recent.map((entry) =>
+    entry.output ? `${entry.call}\n  → ${entry.output}` : entry.call,
+  )
+  let text = `${TOOL_DIGEST_HEADER}\n${lines.join("\n")}`
+  if (text.length > TEXT_ONLY_HANDOFF_TOOL_DIGEST_CAP) {
+    text = `${text.slice(0, TEXT_ONLY_HANDOFF_TOOL_DIGEST_CAP - HANDOFF_TRUNCATION_MARKER.length)}${HANDOFF_TRUNCATION_MARKER}`
+  }
+  return text
+}
+
+/**
  * T3-Code-style `create_with_handoff` prompt builder (v0.2.0).
  * Plain-text-only handoff: ONLY `[Historical user]` / `[Historical assistant]`
- * text turns (capped at `maxChars`, default 16,000), dropping all reasoning,
+ * text turns (capped at `maxChars`, default 64,000), dropping all reasoning,
  * tool calls, tool results, schemas, todos, and approvals — followed by the
  * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
  * zero OpenCode system prompt, zero tool schema injection.
@@ -593,7 +730,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
   options?: { readonly maxChars?: number },
 ): AcpContentBlock[] {
-  const maxChars = options?.maxChars ?? 16_000
+  const maxChars = options?.maxChars ?? TEXT_ONLY_HANDOFF_MAX_CHARS
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -611,18 +748,26 @@ export function buildTextOnlyHandoffPromptBlocks(
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
     if (isLocalStatusMessage(msg as any)) continue
-    const text = extractHistoryText(msg)
+    const text = extractHistoryText(msg, true)
     if (!text) continue
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
   }
 
+  // Pin the compaction summary and a short tool digest ahead of the rolling
+  // window. They are the highest-value, oldest material: without pinning they
+  // are the first lines the newest-first trim drops.
+  const summary = extractLatestSummary(priorMsgs)
+  const digest = buildToolDigest(priorMsgs)
+  const pinned = [summary, digest].filter((block): block is string => Boolean(block))
+  const pinnedOverhead = pinned.reduce((sum, block) => sum + block.length + 2, 0)
+
   // Newest-first budget: drop oldest lines first so the most recent context survives.
-  // The header line is framing overhead reserved up front (the "\n\n"
-  // separators and trailing newline are already counted by the +2 per line
-  // below), so the entire historical block (excluding the latest user prompt)
-  // never exceeds maxChars. The truncation marker length is reserved too.
+  // The header line and pinned blocks are framing overhead reserved up front
+  // (the "\n\n" separators and trailing newline are already counted by the +2
+  // per line below), so the whole historical block (excluding the latest user
+  // prompt) never exceeds maxChars. The truncation marker length is reserved too.
   const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
-  const budget = Math.max(0, maxChars - framingOverhead)
+  const budget = Math.max(0, maxChars - framingOverhead - pinnedOverhead)
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
   while (lines.length > 1 && total > budget) {
     const dropped = lines.shift()!
@@ -637,10 +782,12 @@ export function buildTextOnlyHandoffPromptBlocks(
   }
 
   const blocks: AcpContentBlock[] = []
-  if (lines.length > 0) {
+  const sections = [...pinned]
+  if (lines.length > 0) sections.push(lines.join("\n\n"))
+  if (sections.length > 0) {
     blocks.push({
       type: "text",
-      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`,
+      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${sections.join("\n\n")}\n`,
     })
   }
 
